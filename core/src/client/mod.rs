@@ -396,7 +396,7 @@ pub struct SparkConnectClient<T> {
 
 impl<T> SparkConnectClient<T>
 where
-    T: tonic::client::GrpcService<tonic::body::Body>,
+    T: tonic::client::GrpcService<tonic::body::Body> + Clone,
     T::Error: Into<StdError>,
     T::ResponseBody: Body<Data = Bytes> + Send + 'static,
     <T::ResponseBody as Body>::Error: Into<StdError> + Send,
@@ -422,6 +422,12 @@ where
         self.builder.session_id.to_string()
     }
 
+    /// A handle of its own for one request. The handles share the connection and the
+    /// token, and no lock is held while the server answers.
+    fn stub(&self) -> SparkConnectServiceClient<T> {
+        self.stub.read().clone()
+    }
+
     fn execute_plan_request_with_metadata(&self) -> spark::ExecutePlanRequest {
         spark::ExecutePlanRequest {
             session_id: self.session_id(),
@@ -443,16 +449,13 @@ where
         }
     }
 
-    #[allow(clippy::await_holding_lock)]
     async fn execute_and_fetch(
         &mut self,
         req: spark::ExecutePlanRequest,
     ) -> Result<(), SparkError> {
-        let mut client = self.stub.write();
+        let mut client = self.stub();
 
         let mut resp = client.execute_plan(req).await?.into_inner();
-
-        drop(client);
 
         // clear out any prior responses
         self.handler = ResponseHandler::new();
@@ -469,7 +472,6 @@ where
         Ok(())
     }
 
-    #[allow(clippy::await_holding_lock)]
     pub async fn analyze(
         &mut self,
         analyze: spark::analyze_plan_request::Analyze,
@@ -478,19 +480,16 @@ where
 
         req.analyze = Some(analyze);
 
-        let mut client = self.stub.write();
+        let mut client = self.stub();
 
         // clear out any prior responses
         self.analyzer = AnalyzeHandler::new();
 
         let resp = client.analyze_plan(req).await?.into_inner();
 
-        drop(client);
-
         self.handle_analyze(resp)
     }
 
-    #[allow(clippy::await_holding_lock)]
     pub async fn interrupt_request(
         &mut self,
         interrupt_type: spark::interrupt_request::InterruptType,
@@ -527,11 +526,9 @@ where
             }
         };
 
-        let mut client = self.stub.write();
+        let mut client = self.stub();
 
         let resp = client.interrupt(req).await?.into_inner();
-        drop(client);
-
         Ok(resp)
     }
 
@@ -571,7 +568,6 @@ where
         self.tags = vec![];
     }
 
-    #[allow(clippy::await_holding_lock)]
     pub async fn config_request(
         &mut self,
         operation: spark::config_request::Operation,
@@ -583,11 +579,9 @@ where
             operation: Some(operation),
         };
 
-        let mut client = self.stub.write();
+        let mut client = self.stub();
 
         let resp = client.config(operation).await?.into_inner();
-        drop(client);
-
         Ok(resp)
     }
 
@@ -854,5 +848,49 @@ mod tests {
 
         assert!(cb.use_ssl());
         assert_eq!("https://127.0.0.1:443", cb.endpoint());
+    }
+
+    /// A server that accepts a connection and never answers, as one whose process is
+    /// paused does. The requests run on one thread, so one that blocks it, rather than
+    /// waiting in the runtime, also stops the timer.
+    #[test]
+    fn a_request_without_an_answer_does_not_block_the_next() {
+        use std::time::Duration;
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("builds a runtime");
+            runtime.block_on(async {
+                let server = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+                let port = server.local_addr().expect("has an address").port();
+                let builder = ChannelBuilder::create(&format!("sc://127.0.0.1:{port}"))
+                    .expect("a valid connection string");
+                let channel = tonic::transport::Endpoint::from_shared(builder.endpoint())
+                    .expect("a valid endpoint")
+                    .connect_lazy();
+                let stub = Arc::new(RwLock::new(SparkConnectServiceClient::new(channel)));
+                let client = SparkConnectClient::new(stub, builder);
+
+                let requests: Vec<_> = (0..2)
+                    .map(|_| {
+                        let mut client = client.clone();
+                        tokio::spawn(
+                            async move { client.execute_command(spark::Plan::default()).await },
+                        )
+                    })
+                    .collect();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                done.send(requests.iter().filter(|r| r.is_finished()).count())
+                    .expect("the test is waiting");
+            });
+        });
+
+        let answered = finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the second request blocked the thread the first one needs");
+        assert_eq!(answered, 0, "the server never answers");
     }
 }
