@@ -47,6 +47,9 @@ datafusion = { workspace = true, optional = true }
 polars = { workspace = true, optional = true }
 polars-arrow = { workspace = true, optional = true }
 
+[dev-dependencies]
+tonic = { workspace = true, features = ["router"] }
+
 [build-dependencies]
 tonic-build = "0.14"
 tonic-prost-build = "0.14"
