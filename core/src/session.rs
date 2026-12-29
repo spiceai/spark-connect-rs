@@ -26,6 +26,11 @@ use tonic_web_wasm_client::Client;
 
 use tonic::service::interceptor::InterceptedService;
 
+/// The largest answer message a Spark server may send. Spark sizes its Arrow batches for this
+/// limit, and its own clients use the same one; tonic's default is 4 MiB.
+/// See `grpc_max_message_size` in the [Spark Documentation](https://github.com/apache/spark/blob/master/sql/connect/docs/client-connection-string.md)
+const MAX_MESSAGE_SIZE: usize = 128 * 1024 * 1024;
+
 /// SparkSessionBuilder creates a remote Spark Session a connection string.
 ///
 /// The connection string is define based on the requirements from [Spark Documentation](https://github.com/apache/spark/blob/master/connector/connect/docs/client-connection-string.md)
@@ -100,7 +105,8 @@ impl SparkSessionBuilder {
         let service_client = SparkConnectServiceClient::with_interceptor(
             channel,
             MetadataInterceptor::new(token.clone(), self.channel_builder.headers().clone()),
-        );
+        )
+        .max_decoding_message_size(MAX_MESSAGE_SIZE);
 
         let client = Arc::new(RwLock::new(service_client));
 
@@ -127,7 +133,8 @@ impl SparkSessionBuilder {
         let service_client = SparkConnectServiceClient::with_interceptor(
             inner,
             MetadataInterceptor::new(token.clone(), self.channel_builder.headers().to_owned()),
-        );
+        )
+        .max_decoding_message_size(MAX_MESSAGE_SIZE);
 
         let client = Arc::new(RwLock::new(service_client));
 
@@ -398,6 +405,15 @@ impl SparkSession {
 mod tests {
     use super::*;
 
+    use std::task::{Context, Poll};
+
+    use arrow::array::{ArrayRef, StringArray};
+    use arrow_ipc::writer::StreamWriter;
+    use spark::execute_plan_response::{ArrowBatch, ResponseType};
+    use tonic::body::Body;
+    use tonic::codegen::{http, BoxFuture, Service};
+    use tonic::transport::server::{Server, TcpIncoming};
+
     #[test]
     fn test_session_builder() {
         let connection = "sc://myhost.com:443/;token=ABCDEFG;user_agent=some_agent;user_id=user123";
@@ -523,5 +539,94 @@ mod tests {
         assert!(val);
 
         Ok(())
+    }
+
+    /// Answers every request with one Arrow batch.
+    #[derive(Clone)]
+    struct OneBatch(spark::ExecutePlanResponse);
+
+    impl tonic::server::NamedService for OneBatch {
+        const NAME: &'static str = "spark.connect.SparkConnectService";
+    }
+
+    impl Service<tonic::Request<spark::ExecutePlanRequest>> for OneBatch {
+        type Response = tonic::Response<spark::ExecutePlanResponse>;
+        type Error = tonic::Status;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: tonic::Request<spark::ExecutePlanRequest>) -> Self::Future {
+            let response = self.0.clone();
+            Box::pin(async move { Ok(tonic::Response::new(response)) })
+        }
+    }
+
+    impl Service<http::Request<Body>> for OneBatch {
+        type Response = http::Response<Body>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+            let service = self.clone();
+            Box::pin(async move {
+                let codec = tonic_prost::ProstCodec::default();
+                Ok(tonic::server::Grpc::new(codec)
+                    .unary(service, request)
+                    .await)
+            })
+        }
+    }
+
+    /// Spark puts up to 10,000 rows in one message by default.
+    #[tokio::test]
+    async fn an_answer_with_a_large_message_is_read() {
+        let row = "x".repeat(1_000);
+        let rows = RecordBatch::try_from_iter([(
+            "s",
+            Arc::new(StringArray::from(vec![row.as_str(); 10_000])) as ArrayRef,
+        )])
+        .expect("a valid batch");
+        let mut writer = StreamWriter::try_new(Vec::new(), &rows.schema()).expect("a writer");
+        writer.write(&rows).expect("writes the batch");
+        let data = writer.into_inner().expect("ends the stream");
+
+        let session_id = "00000000-0000-0000-0000-000000000001";
+        let answer = spark::ExecutePlanResponse {
+            session_id: session_id.to_string(),
+            response_type: Some(ResponseType::ArrowBatch(ArrowBatch {
+                row_count: 10_000,
+                data,
+            })),
+            ..Default::default()
+        };
+
+        let incoming = TcpIncoming::bind("127.0.0.1:0".parse().expect("an address"))
+            .expect("binds a listener");
+        let port = incoming.local_addr().expect("has an address").port();
+        tokio::spawn(
+            Server::builder()
+                .add_service(OneBatch(answer))
+                .serve_with_incoming(incoming),
+        );
+
+        let session =
+            SparkSessionBuilder::remote(&format!("sc://127.0.0.1:{port}/;session_id={session_id}"))
+                .expect("a valid connection string")
+                .build()
+                .await
+                .expect("connects");
+        let read = Arc::new(session)
+            .client()
+            .to_arrow(spark::Plan::default())
+            .await
+            .expect("reads the answer");
+        assert_eq!(read, rows);
     }
 }
